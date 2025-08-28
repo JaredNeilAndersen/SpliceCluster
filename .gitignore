@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Envs
+.venv/
+env/
+venv/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# JetBrains / PyCharm
+.idea/
+
+# Data / Models (use Git LFS if needed)
+*.h5ad
+*.h5
+*.pt
+*.pkl
+*.npy
