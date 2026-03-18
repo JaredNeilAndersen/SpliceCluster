@@ -1,38 +1,31 @@
 [build-system]
-requires = ["setuptools>=64", "wheel", "build"]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "splicecluster"
-version = "0.1.0"
-description = "Velocity-aware single-cell clustering"
+name = "SpliceCluster"
+version = "0.2.0"
+description = "Velocity-informed single-cell clustering"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { file = "LICENSE" }
-authors = [{ name = "Jared Andersen", email = "jared.andersen@utah.edu" }]
-keywords = ["single-cell", "rna-velocity", "scanpy", "scvelo"]
-classifiers = [
-  "Programming Language :: Python :: 3",
-  "License :: OSI Approved :: MIT License",
-  "Operating System :: OS Independent",
-  "Topic :: Scientific/Engineering :: Bioinformatics",
+authors = [
+  { name = "Jared Andersen" }
 ]
 dependencies = [
-  "anndata>=0.9",
-  "scanpy>=1.9",
-  "scvelo>=0.3",
-  "numpy>=1.23",
-  "scipy>=1.10",
-  "pandas>=1.5",
-  "scikit-learn>=1.2"
+  "numpy",
+  "pandas",
+  "scipy",
+  "matplotlib",
+  "scikit-learn",
+  "anndata",
+  "scanpy",
+  "scvelo",
+  "torch"
 ]
 
-[project.optional-dependencies]
-ae = ["torch>=2.0"]
-
-[project.urls]
-Homepage = "https://github.com/JaredNeilAndersen/SpliceCluster"
-Issues   = "https://github.com/JaredNeilAndersen/SpliceCluster/issues"
+[tool.setuptools]
+include-package-data = true
 
 [tool.setuptools.packages.find]
 include = ["splicecluster*"]

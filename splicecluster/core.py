@@ -1,421 +1,523 @@
-"""
-SpliceCluster core utilities
-===========================
+# ============================== SpliceCluster: Baseline (strict) vs Projected t=0.25 ==============================
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+import scanpy as sc
+import matplotlib.pyplot as plt
+from sklearn.metrics import adjusted_rand_score
 
-This module bundles a velocity-aware single-cell workflow into a single file:
-- filter_high_velocity_genes
-- compute_dynamics_over_time_range (with PCA gene masking that can include velocity genes)
-- calculate_velocity_angles (edge-wise by default)
-- modify_edge_weights_by_velocity_angles_fast (angle-based reweighting of kNN graph)
-- use_velocity_time (activate a chosen time's PCA/graph/UMAP)
-- _to_bool_array (internal helper)
+# ------------------------------ Helpers ------------------------------
 
-All functions operate on a Scanpy AnnData with layers 'spliced' and 'unspliced'.
+def _time_alias(t: float) -> str:
+    return f"{int(t)}" if float(t).is_integer() else str(t).replace(".", "p")
 
-Notes
------
-* We avoid removing cells in intermediate copies to keep shapes aligned when
-  writing embeddings back to the original AnnData.
-* Lists of genes are stored in `adata.uns` (not `.obsm`) to avoid shape errors.
-* Per-time neighbors are stored in `adata.uns['neighbors_time_{i}']` and can be
-  activated later with `use_velocity_time`.
-"""
-from __future__ import annotations
-from typing import Optional, Union, Iterable
+def _pick_matrix(adata, prefer_layer=None):
+    """Choose raw counts to build the strict default baseline."""
+    if prefer_layer and prefer_layer in adata.layers:
+        return adata.layers[prefer_layer].copy()
+    for cand in ["counts", "raw_counts", "X_raw", "spliced"]:
+        if cand in adata.layers:
+            return adata.layers[cand].copy()
+    return adata.X.copy()
+
+def _get_scalar(M, i, j):
+    v = M[i, j]
+    if hasattr(v, "A"):  # 1x1 sparse
+        return float(v.A[0,0])
+    try:
+        return float(v)
+    except Exception:
+        return float(np.asarray(v).ravel()[0])
+
+# ------------------------------ 1) Strict default Scanpy baseline (freeze + keep RAW snapshot) ------------------------------
+
+def make_true_scanpy_default_baseline_with_raw(
+    adata,
+    *,
+    counts_layer=None,          # 'counts' or 'spliced', etc.; None uses current .X
+    n_top_genes=2000,
+    n_pcs=50,
+    n_neighbors=15,
+    leiden_resolution=1.0,
+    random_state=0
+):
+    """Default Scanpy recipe on chosen raw counts, then freeze artifacts + raw snapshot."""
+    # RAW snapshot (before normalization)
+    raw = _pick_matrix(adata, prefer_layer=counts_layer)
+    if not sp.issparse(raw): raw = sp.csr_matrix(raw)
+    adata.layers["counts_baseline_raw"] = raw.tocsr().astype(np.float32, copy=True)
+
+    # Build strict default baseline
+    adata.X = raw.copy()
+    sc.pp.normalize_total(adata, target_sum=1e4)
+    sc.pp.log1p(adata)
+    sc.pp.highly_variable_genes(adata, flavor="seurat_v3", n_top_genes=n_top_genes)
+    adata.raw = adata  # keep for DE
+    sc.pp.scale(adata, max_value=10)
+    sc.pp.pca(adata, n_comps=n_pcs, svd_solver="arpack")  # use_highly_variable=True by default
+    sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_pcs, method="umap", metric="euclidean")
+    sc.tl.umap(adata, random_state=random_state)
+    sc.tl.leiden(adata, resolution=leiden_resolution, key_added="leiden_baseline")
+
+    # Freeze normalized/log1p matrix that baseline used
+    adata.layers["X_baseline_backup"] = adata.X.copy()
+
+    # Save masks/PCs/params
+    hv = adata.var["highly_variable"].astype(bool).to_numpy() if "highly_variable" in adata.var else np.ones(adata.n_vars, bool)
+    adata.var["highly_variable_baseline"] = hv
+    adata.obsm["X_pca_baseline"]  = adata.obsm["X_pca"].copy()
+    adata.obsm["X_umap_baseline"] = adata.obsm["X_umap"].copy()
+    adata.obs["leiden_baseline"]  = adata.obs["leiden_baseline"].astype("category")
+
+    PCs_used = adata.varm["PCs"]
+    if PCs_used.shape[0] == adata.n_vars:
+        adata.varm["PCs_baseline"] = PCs_used.astype(np.float32, copy=True)
+    else:
+        PCs_full = np.zeros((adata.n_vars, PCs_used.shape[1]), dtype=np.float32)
+        PCs_full[hv, :] = PCs_used
+        adata.varm["PCs_baseline"] = PCs_full
+
+    adata.uns["baseline_params"] = dict(
+        pipeline="strict_scanpy_default",
+        counts_layer=counts_layer,
+        n_top_genes=n_top_genes, n_pcs=n_pcs, n_neighbors=n_neighbors,
+        metric="euclidean", svd_solver="arpack",
+        umap_random_state=random_state, leiden_resolution=leiden_resolution
+    )
+    adata.uns["baseline_frozen"] = True
+
+# ------------------------------ 2) Project raw counts via velocity ------------------------------
+
+def compute_projected_counts(
+    adata, t: float,
+    *,
+    total_mode: str = "S_only",     # "S_only" or "S_plus_U"
+    weight_by_r2: bool = True,
+    cap_delta_quantile: float = 0.995
+):
+    """
+    Build raw projected counts X_proj (CSR) at time t using:
+        S_t = S + t * (beta * U - gamma * S)
+    Optionally totals: S_plus_U. Clips negatives to 0. Returns CSR counts.
+    """
+    S = adata.layers["spliced"]; U = adata.layers["unspliced"]
+    if not sp.issparse(S): S = sp.csr_matrix(S)
+    if not sp.issparse(U): U = sp.csr_matrix(U)
+    S = S.tocsr().astype(np.float32)
+    U = U.tocsr().astype(np.float32)
+
+    beta  = np.asarray(adata.var["fit_beta"],  dtype=np.float32)
+    gamma = np.asarray(adata.var["fit_gamma"], dtype=np.float32)
+    finite = np.isfinite(beta) & np.isfinite(gamma)
+
+    if weight_by_r2 and "fit_r2" in adata.var.columns:
+        r2 = np.clip(np.asarray(adata.var["fit_r2"], dtype=np.float32), 0, 1)
+    else:
+        r2 = np.ones(adata.n_vars, dtype=np.float32)
+
+    # Compute D only on finite genes
+    B = sp.diags(beta[finite],  0, dtype=np.float32)
+    G = sp.diags(gamma[finite], 0, dtype=np.float32)
+    S_v = S[:, finite]; U_v = U[:, finite]
+    D_v = (U_v @ B - S_v @ G).tocsr()
+    if weight_by_r2:
+        D_v = D_v @ sp.diags(r2[finite], 0, dtype=np.float32)
+
+    # Clip extreme deltas per gene (robustness)
+    if 0.5 < cap_delta_quantile < 1.0:
+        Dc = D_v.tocsc(copy=True)
+        for j in range(Dc.shape[1]):
+            s, e = Dc.indptr[j], Dc.indptr[j+1]
+            if s == e: continue
+            col = Dc.data[s:e]
+            cap = np.quantile(np.abs(col), cap_delta_quantile)
+            if cap > 0:
+                np.clip(col, -cap, cap, out=col)
+        D_v = Dc.tocsr()
+
+    # Project spliced on finite set; stitch back to full var
+    S_proj_v = (S_v + float(t) * D_v).tocsr()
+    if S_proj_v.data.size:
+        bad = ~np.isfinite(S_proj_v.data)
+        if bad.any(): S_proj_v.data[bad] = 0.0
+        S_proj_v.data[S_proj_v.data < 0.0] = 0.0
+
+    X_proj = sp.csr_matrix((adata.n_obs, adata.n_vars), dtype=np.float32)
+    cols_finite = np.where(finite)[0]
+    X_proj[:, cols_finite] = S_proj_v
+    if (~finite).any():
+        X_proj[:, ~finite] = S[:, ~finite]
+
+    if total_mode == "S_plus_U":
+        X_proj = (X_proj + U).tocsr()
+    elif total_mode != "S_only":
+        raise ValueError("total_mode must be 'S_only' or 'S_plus_U'")
+
+    return X_proj
+
+# ------------------------------ 3) Overwrite .X with projected counts & run SAME Scanpy pipeline ------------------------------
+
+def run_scanpy_on_matrix_like_baseline(
+    adata,
+    X_counts: sp.csr_matrix,
+    *,
+    reuse_baseline_hvg=True
+):
+    """Normalize/log1p(X_counts) into .X and rerun the SAME baseline params."""
+    assert sp.isspmatrix_csr(X_counts)
+
+    # Save raw projected counts for verification
+    adata.layers["projected_counts_raw"] = X_counts
+
+    # Normalize_total(1e4) + log1p into .X
+    lib = np.asarray(X_counts.sum(axis=1)).ravel().astype(np.float64)
+    scale = np.ones_like(lib); nz = lib > 0
+    scale[nz] = 1e4 / lib[nz]
+    Xn = X_counts.multiply(scale[:, None]).tocsr()
+    Xn.data = np.log1p(Xn.data, dtype=np.float32)
+    adata.X = Xn
+
+    # Use frozen baseline params for stability
+    bp = adata.uns["baseline_params"]
+    n_top_genes = bp["n_top_genes"]
+    n_pcs = bp["n_pcs"]
+    n_neighbors = bp["n_neighbors"]
+    leiden_resolution = bp["leiden_resolution"]
+    umap_random_state = bp["umap_random_state"]
+
+    # HVGs: reuse frozen mask or recompute to match your baseline choice
+    if reuse_baseline_hvg and "highly_variable_baseline" in adata.var:
+        adata.var["highly_variable"] = np.asarray(adata.var["highly_variable_baseline"]).astype(bool)
+    else:
+        sc.pp.highly_variable_genes(adata, flavor="seurat_v3", n_top_genes=n_top_genes)
+
+    # EXACT same steps as baseline
+    sc.pp.scale(adata, max_value=10)
+    sc.pp.pca(adata, n_comps=n_pcs, svd_solver="arpack")
+    sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_pcs, method="umap", metric="euclidean")
+    sc.tl.umap(adata, random_state=umap_random_state)
+    # caller will run Leiden with the baseline resolution
+
+# ------------------------------ 4) Driver that guarantees t=0 equals baseline ------------------------------
+
+def project_and_cluster(
+    adata, t: float,
+    *,
+    total_mode="S_only",
+    weight_by_r2=True,
+    cap_delta_quantile=0.995,
+    reuse_baseline_hvg=True
+):
+    """
+    If t == 0: copy baseline keys (no recompute; ARI=1).
+    If t > 0: compute projected counts, overwrite .X, rerun SAME Scanpy pipeline,
+              run Leiden, save UMAP/PCA under time-stamped keys.
+    """
+    tkey = _time_alias(t)
+    if float(t) == 0.0:
+        adata.obsm[f"X_umap_time_{tkey}"] = adata.obsm["X_umap_baseline"].copy()
+        adata.obsm[f"X_pca_time_{tkey}"]  = adata.obsm["X_pca_baseline"].copy()
+        adata.obs[f"leiden_t{tkey}"]      = adata.obs["leiden_baseline"].copy()
+        return f"leiden_t{tkey}"
+
+    X_proj = compute_projected_counts(
+        adata, t,
+        total_mode=total_mode,
+        weight_by_r2=weight_by_r2,
+        cap_delta_quantile=cap_delta_quantile
+    )
+    run_scanpy_on_matrix_like_baseline(adata, X_proj, reuse_baseline_hvg=reuse_baseline_hvg)
+    lbl_key = f"leiden_t{tkey}"
+    sc.tl.leiden(adata, resolution=adata.uns["baseline_params"]["leiden_resolution"], key_added=lbl_key)
+    adata.obsm[f"X_umap_time_{tkey}"] = adata.obsm["X_umap"].copy()
+    adata.obsm[f"X_pca_time_{tkey}"]  = adata.obsm["X_pca"].copy()
+    return lbl_key
+
+# ------------------------------ 5) Plot & ARI comparison ------------------------------
+
+def compare_baseline_vs_t(adata, t, label_key=None, point_size=6):
+    tkey = _time_alias(t)
+    Xb = adata.obsm["X_umap_baseline"]
+    Lb = adata.obs["leiden_baseline"].astype(str).to_numpy()
+    Xt = adata.obsm[f"X_umap_time_{tkey}"]
+    if label_key is None:
+        label_key = f"leiden_t{tkey}"
+    Lt = adata.obs[label_key].astype(str).to_numpy()
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+    for ax, X, lab, title in [(axes[0], Xb, Lb, "Baseline"),
+                              (axes[1], Xt, Lt, f"Projected t={t}")]:
+        cats = pd.Categorical(lab)
+        for i, cat in enumerate(cats.categories):
+            idx = np.where(cats.codes == i)[0]
+            ax.scatter(X[idx,0], X[idx,1], s=point_size, alpha=0.85)
+        ax.set_title(title); ax.set_xticks([]); ax.set_yticks([]); ax.set_frame_on(False)
+    plt.tight_layout(); plt.show()
+
+    ari = adjusted_rand_score(Lb, Lt)
+    print(f"ARI(baseline, t={t}) = {ari:.3f}")
+
+# ------------------------------ 6) Value printers for verification ------------------------------
+
+def print_examples_for_cells_genes(adata, cells, genes):
+    """Print baseline RAW, projected RAW, baseline norm/log1p, projected norm/log1p for selected (cells, genes)."""
+    if "counts_baseline_raw" not in adata.layers:
+        raise KeyError("counts_baseline_raw missing. Rebuild baseline first.")
+    if "projected_counts_raw" not in adata.layers:
+        raise KeyError("projected_counts_raw missing. Run the t>0 projection first.")
+    if "X_baseline_backup" not in adata.layers:
+        raise KeyError("X_baseline_backup missing. Rebuild baseline first.")
+
+    raw_base = adata.layers["counts_baseline_raw"]
+    raw_proj = adata.layers["projected_counts_raw"]
+    X_base   = adata.layers["X_baseline_backup"]   # normalized/log1p baseline
+    X_proj   = adata.X                             # normalized/log1p projected (current .X)
+
+    rows = []
+    for i in cells:
+        for g in genes:
+            if g not in adata.var_names:
+                rows.append(dict(cell=i, gene=g, note="(gene not found)"))
+                continue
+            j = int(np.where(adata.var_names == g)[0][0])
+            base_raw = _get_scalar(raw_base, i, j)
+            proj_raw = _get_scalar(raw_proj, i, j)
+            base_nrm = _get_scalar(X_base,   i, j)
+            proj_nrm = _get_scalar(X_proj,   i, j)
+            rows.append(dict(
+                cell=i, gene=g,
+                baseline_raw=base_raw,
+                projected_raw=proj_raw,
+                delta_raw=proj_raw - base_raw,
+                baseline_norm_log1p=base_nrm,
+                projected_norm_log1p=proj_nrm,
+                delta_norm_log1p=proj_nrm - base_nrm
+            ))
+    df = pd.DataFrame(rows)
+    display(df)
+    return df
+
+def print_top_changes(adata, n_cells=3, n_genes=5):
+    """Show cells with biggest total RAW change and list their top-changed genes."""
+    if "counts_baseline_raw" not in adata.layers or "projected_counts_raw" not in adata.layers:
+        raise KeyError("Need counts_baseline_raw and projected_counts_raw; run baseline + projection first.")
+    base = adata.layers["counts_baseline_raw"].tocsr()
+    proj = adata.layers["projected_counts_raw"].tocsr()
+    D = proj - base  # CSR
+
+    cell_change = np.asarray(np.abs(D).sum(axis=1)).ravel()
+    top_cells = np.argsort(-cell_change)[:n_cells]
+
+    for i in top_cells:
+        row = D.getrow(i)
+        if row.nnz == 0:
+            print(f"Cell {i}: no changes.")
+            continue
+        idx = row.indices
+        val = row.data
+        order = np.argsort(-np.abs(val))[:n_genes]
+        genes = adata.var_names[idx[order]].tolist()
+        print(f"\nCell {i} – top {len(genes)} changed genes:")
+        _ = print_examples_for_cells_genes(adata, [i], genes)
 
 import numpy as np
 import pandas as pd
-import scanpy as sc
-import scvelo as scv
-from anndata import AnnData
-from sklearn.metrics import silhouette_score
 import scipy.sparse as sp
 
-__all__ = [
-    "filter_high_velocity_genes",
-    "compute_dynamics_over_time_range",
-    "calculate_velocity_angles",
-    "modify_edge_weights_by_velocity_angles_fast",
-    "use_velocity_time",
-]
+# --- utilities ---
+def _to_csr(M):
+    if M is None: return None
+    return M.tocsr() if sp.issparse(M) else sp.csr_matrix(M)
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+def _normalize_log1p_counts(X_csr, target_sum=1e4):
+    """Row-normalize to target_sum and log1p. Returns CSR float32."""
+    X = _to_csr(X_csr).astype(np.float32, copy=True)
+    lib = np.asarray(X.sum(axis=1)).ravel()
+    scale = np.ones_like(lib, dtype=np.float32)
+    nz = lib > 0
+    scale[nz] = target_sum / lib[nz]
+    X = X.multiply(scale[:, None])
+    X.data = np.log1p(X.data, dtype=np.float32)
+    return X
 
-def _to_bool_array(arr: Union[Iterable, np.ndarray, pd.Series], n_vars: int) -> np.ndarray:
-    """Coerce *arr* to a boolean NumPy array of length *n_vars*.
-    Raises if lengths mismatch.
+def _fro_diff(A, B):
+    D = (A - B)
+    if sp.issparse(D):
+        return float(np.sqrt((D.data**2).sum()))
+    return float(np.linalg.norm(D))
+
+def _l1_diff(A, B):
+    D = (A - B)
+    if sp.issparse(D):
+        return float(np.abs(D.data).sum() + (D.nnz == 0)*0)  # sparse-safe
+    return float(np.abs(D).sum())
+
+def _cellwise_corr(A, B):
+    """Pearson r per cell between rows of A and B (sparse-safe)."""
+    A = _to_csr(A); B = _to_csr(B)
+    r = np.zeros(A.shape[0], dtype=np.float32)
+    for i in range(A.shape[0]):
+        a = A.getrow(i).toarray().ravel()
+        b = B.getrow(i).toarray().ravel()
+        if np.all(a == 0) or np.all(b == 0):
+            r[i] = np.nan
+        else:
+            aa = a - a.mean(); bb = b - b.mean()
+            den = np.sqrt((aa**2).sum()) * np.sqrt((bb**2).sum())
+            r[i] = (aa @ bb) / den if den > 0 else np.nan
+    return r
+
+def _top_diff_genes(A, B, var_names, k=10):
+    D = (A - B).tocsc()
+    abs_gene = np.array(np.abs(D).sum(axis=0)).ravel()
+    idx = np.argsort(-abs_gene)[:k]
+    return pd.DataFrame({"gene": var_names[idx], "abs_diff": abs_gene[idx]})
+
+def _top_diff_cells(A, B, obs_names, k=10):
+    D = (A - B).tocsr()
+    abs_cell = np.array(np.abs(D).sum(axis=1)).ravel()
+    idx = np.argsort(-abs_cell)[:k]
+    return pd.DataFrame({"cell": obs_names[idx], "abs_diff": abs_cell[idx]})
+
+# --- main report ---
+def report_X_vs_layers_consistency(adata, use_ambiguous=True, target_sum=1e4, top_k=10):
     """
-    a = np.asarray(arr).astype(bool)
-    if a.size != n_vars:
-        raise ValueError(f"Boolean mask length {a.size} != n_vars {n_vars}")
-    return a
-
-
-# ---------------------------------------------------------------------------
-# 1) Select high-velocity genes & PCA on them
-# ---------------------------------------------------------------------------
-
-def filter_high_velocity_genes(
-    adata: AnnData,
-    velocity_threshold: Optional[float] = None,
-    top_n: Optional[int] = None,
-    add_to_hvg: bool = False,
-    velocity_mode: str = "stochastic",
-    min_cells: int = 3,
-    target_sum: float = 1e4,
-) -> None:
-    """Identify high-velocity genes and write PCA + gene list back to `adata`.
-
-    *Gene-level* filtering only (no cell filtering) preserves `n_obs` so we can
-    safely attach cell embeddings back to the original AnnData.
-
-    Writes
-    ------
-    - `adata.obsm['velocity_pca']`        : (cells × PCs) PCA on selected genes
-    - `adata.uns['velocity_genes']`       : list of selected genes
-    - If `add_to_hvg=True`, marks those genes in `adata.var['highly_variable']`.
+    Compare current adata.X to normalized/log1p versions of:
+      S = spliced
+      SU = spliced + unspliced
+      SUA = spliced + unspliced + ambiguous (if present and use_ambiguous=True)
+    Prints summary and returns a dict of comparisons.
     """
-    # Work on a copy, but **do not remove cells**
-    ad = adata.copy()
+    # current pipeline matrix (what PCA/neighbors see)
+    X = _to_csr(adata.X)
 
-    # Gene filtering + normalization
-    sc.pp.filter_genes(ad, min_cells=min_cells)
-    sc.pp.normalize_total(ad, target_sum=target_sum)
-    sc.pp.log1p(ad)
+    # gather raw layers
+    S = _to_csr(adata.layers.get("spliced"))
+    U = _to_csr(adata.layers.get("unspliced"))
+    A = _to_csr(adata.layers.get("ambiguous")) if use_ambiguous and ("ambiguous" in adata.layers) else None
 
-    # Velocity on the copy (creates layers['velocity'] in the copy)
-    scv.tl.velocity(ad, mode=velocity_mode)
+    if S is None or U is None:
+        raise KeyError("Need adata.layers['spliced'] and ['unspliced'] present to compare.")
 
-    V = ad.layers["velocity"]
-    if not isinstance(V, np.ndarray):
-        V = V.toarray()
+    SU  = (S + U).tocsr()
+    SUA = (SU + A).tocsr() if A is not None else None
 
-    # Per-gene variability of velocity across cells
-    vel_std = V.std(axis=0)
+    # normalize+log1p to same space as X
+    S_n   = _normalize_log1p_counts(S,   target_sum=target_sum)
+    SU_n  = _normalize_log1p_counts(SU,  target_sum=target_sum)
+    SUA_n = _normalize_log1p_counts(SUA, target_sum=target_sum) if SUA is not None else None
 
-    if top_n is not None:
-        idx = np.argsort(-vel_std)[:top_n]
-    elif velocity_threshold is not None:
-        idx = np.where(vel_std > velocity_threshold)[0]
-    else:
-        raise ValueError("Provide either 'top_n' or 'velocity_threshold'.")
-
-    selected_genes_copy = ad.var_names[idx]
-    # Intersect with original gene set to avoid KeyError
-    selected_genes = [g for g in selected_genes_copy if g in adata.var_names]
-
-    # PCA on the selected genes (still same cells)
-    ad = ad[:, selected_genes].copy()
-    sc.pp.pca(ad)
-
-    # Write back
-    adata.obsm["velocity_pca"] = ad.obsm["X_pca"]
-    adata.uns["velocity_genes"] = np.array(selected_genes)
-
-    if add_to_hvg:
-        if "highly_variable" not in adata.var.columns:
-            adata.var["highly_variable"] = False
-        adata.var.loc[selected_genes, "highly_variable"] = True
-
-
-# ---------------------------------------------------------------------------
-# 2) Compute velocity-adjusted tcounts across times and pick best time
-# ---------------------------------------------------------------------------
-
-def compute_dynamics_over_time_range(
-    adata: AnnData,
-    t: int = 1,
-    n_pcs: int = 30,
-    n_neighbors: int = 30,
-    cluster_key: str = "clusters",
-    replace_pca_in_adata: bool = False,
-    pca_gene_mask: Optional[Union[str, np.ndarray]] = None,
-    include_velocity_genes: bool = True,
-) -> AnnData:
-    """Recover velocity parameters and sweep time points 1..t.
-
-    For each time *i* builds velocity-adjusted counts, runs PCA on a masked set
-    of genes (optionally forcing inclusion of previously selected velocity genes),
-    computes neighbors/UMAP, and stores a silhouette score.
-
-    Writes
-    ------
-    - `obsm['X_pca_time_{i}']`, `obsm['X_umap_time_{i}']`
-    - `uns['neighbors_time_{i}']` (connectivities, distances)
-    - `uns['silhouette_time_{i}']`
-    - Best summary: `obs['umap_best_1/2']`, `uns['best_silhouette_time/score']`
-    - Optionally sets `obsm['X_pca']` to the best-time PCA when
-      `replace_pca_in_adata=True`.
-    """
-    # Build the gene mask used for PCA
-    if pca_gene_mask is None:
-        hv = adata.var.get("highly_variable", None)
-        mask = np.ones(adata.n_vars, bool) if hv is None else _to_bool_array(hv, adata.n_vars)
-    elif isinstance(pca_gene_mask, str):
-        if pca_gene_mask not in adata.var.columns:
-            raise KeyError(f"{pca_gene_mask!r} not found in adata.var")
-        mask = _to_bool_array(adata.var[pca_gene_mask], adata.n_vars)
-    else:
-        mask = _to_bool_array(pca_gene_mask, adata.n_vars)
-
-    if include_velocity_genes and "velocity_genes" in adata.uns:
-        vmask = adata.var_names.isin(adata.uns["velocity_genes"])  # boolean
-        mask = np.logical_or(mask, vmask)
-
-    # Recover dynamics parameters if missing
-    if "fit_beta" not in adata.var.keys():
-        scv.tl.recover_dynamics(adata)
-
-    # Aliases (cells × genes)
-    tSplice   = pd.DataFrame.sparse.from_spmatrix(adata.layers["spliced"])
-    tUnsplice = pd.DataFrame.sparse.from_spmatrix(adata.layers["unspliced"])
-
-    beta  = pd.DataFrame(adata.var["fit_beta"]).T.values
-    alpha = pd.DataFrame(adata.var["fit_alpha"]).T.values
-    gamma = pd.DataFrame(adata.var["fit_gamma"]).T.values
-
-    best_sil, best_time, best_umap, best_pca = -1.0, None, None, None
-
-    for i in range(1, t + 1):
-        # Rate equations (cells × genes)
-        dudt = (alpha - tUnsplice.values * beta) * i
-        dsdt = (tUnsplice.values * beta - tSplice.values * gamma) * i
-        tcounts = np.nan_to_num((tSplice.values + dsdt) + (tUnsplice.values + dudt))
-
-        # Temporary AnnData with same obs/var
-        ad_tmp = AnnData(X=tcounts)
-        ad_tmp.obs_names, ad_tmp.var_names = adata.obs_names, adata.var_names
-        ad_tmp.obs = adata.obs.copy()
-
-        # PCA using masked genes
-        ad_mask = ad_tmp[:, mask].copy()
-        sc.pp.pca(ad_mask, n_comps=n_pcs)
-        ad_tmp.obsm["X_pca"] = ad_mask.obsm["X_pca"]
-
-        # Neighbors + UMAP
-        sc.pp.neighbors(ad_tmp, n_neighbors=n_neighbors, n_pcs=n_pcs)
-        sc.tl.umap(ad_tmp)
-
-        # Persist per-time results
-        adata.obsm[f"X_pca_time_{i}"]  = ad_tmp.obsm["X_pca"].copy()
-        adata.obsm[f"X_umap_time_{i}"] = ad_tmp.obsm["X_umap"].copy()
-        adata.uns[f"neighbors_time_{i}"] = {
-            "connectivities": ad_tmp.obsp["connectivities"].copy(),
-            "distances": ad_tmp.obsp["distances"].copy(),
+    # summarize diffs
+    def summarize(name, M):
+        r = _cellwise_corr(X, M)
+        summary = {
+            "name": name,
+            "fro_diff": _fro_diff(X, M),
+            "l1_diff": _l1_diff(X, M),
+            "cell_r_median": float(np.nanmedian(r)),
+            "cell_r_p10": float(np.nanpercentile(r, 10)),
+            "cell_r_p90": float(np.nanpercentile(r, 90)),
+            "cell_r_nan_frac": float(np.mean(np.isnan(r))),
         }
+        return summary, r
 
-        if cluster_key in ad_tmp.obs.columns:
-            sil = silhouette_score(ad_tmp.obsm["X_umap"], ad_tmp.obs[cluster_key])
-            adata.uns[f"silhouette_time_{i}"] = sil
-            if sil > best_sil:
-                best_sil, best_time = sil, i
-                best_umap, best_pca = ad_tmp.obsm["X_umap"].copy(), ad_tmp.obsm["X_pca"].copy()
-        else:
-            adata.uns[f"silhouette_time_{i}"] = np.nan
+    results = []
+    S_sum, rS = summarize("S_only(norm+log1p)", S_n);  results.append(S_sum)
+    SU_sum, rSU = summarize("S_plus_U(norm+log1p)", SU_n); results.append(SU_sum)
+    if SUA_n is not None:
+        SUA_sum, rSUA = summarize("S_plus_U_plus_A(norm+log1p)", SUA_n); results.append(SUA_sum)
 
-    if best_umap is not None:
-        adata.obs["umap_best_1"], adata.obs["umap_best_2"] = best_umap[:, 0], best_umap[:, 1]
-        adata.uns["best_silhouette_score"], adata.uns["best_silhouette_time"] = best_sil, best_time
-        if replace_pca_in_adata and best_pca is not None:
-            adata.obsm["X_pca"] = best_pca
+    df = pd.DataFrame(results).sort_values("fro_diff")
+    print("\n=== Which candidate matches .X best? (smaller is better) ===")
+    display(df)
 
-    return adata
+    # show top-diff genes/cells for the best candidate
+    best_name = df.iloc[0]["name"]
+    best_mat = {"S_only(norm+log1p)": S_n,
+                "S_plus_U(norm+log1p)": SU_n,
+                "S_plus_U_plus_A(norm+log1p)": SUA_n}.get(best_name, S_n)
 
+    print(f"\n=== Top {top_k} genes that differ most (.X vs {best_name}) ===")
+    display(_top_diff_genes(X, best_mat, adata.var_names.to_numpy(), k=top_k))
 
-# ---------------------------------------------------------------------------
-# 3) Activate a chosen time's PCA/graph/UMAP as the current state
-# ---------------------------------------------------------------------------
+    print(f"\n=== Top {top_k} cells that differ most (.X vs {best_name}) ===")
+    display(_top_diff_cells(X, best_mat, adata.obs_names.to_numpy(), k=top_k))
 
-def use_velocity_time(
-    adata: AnnData,
-    time: Union[int, str],
-    n_pcs: int = 30,
-    n_neighbors: int = 30,
-    use_stored_neighbors: bool = True,
-    set_umap: bool = True,
-) -> AnnData:
-    """Make a chosen time the active embedding/graph.
+    # quick global hint if X looks like log1p-normalized counts
+    X_dense_sample = X[:100, :100].toarray()  # small sample
+    frac_int_like = np.mean(np.isclose(X_dense_sample, np.round(X_dense_sample)))
+    print(f"\nHeuristic: sample of .X integer-like fraction = {frac_int_like:.3f} (<< 1.0 suggests log1p/float)")
 
-    time='best' picks `uns['best_silhouette_time']`.
-    Copies PCA/UMAP and either reuses stored neighbors or recomputes them.
-    """
-    if isinstance(time, str) and time == "best":
-        if "best_silhouette_time" not in adata.uns:
-            raise ValueError("No best time stored; run compute_dynamics_over_time_range first.")
-        time = int(adata.uns["best_silhouette_time"])  # type: ignore
+    return {
+        "summary": df,
+        "per_cell_r": {"S": rS, "SU": rSU, "SUA": (rSUA if SUA_n is not None else None)},
+        "best_match": best_name
+    }
+import numpy as np
+import scipy.sparse as sp
+import scanpy as sc
 
-    key_pca, key_umap, key_nei = f"X_pca_time_{time}", f"X_umap_time_{time}", f"neighbors_time_{time}"
-    if key_pca not in adata.obsm:
-        raise KeyError(f"{key_pca} not found in adata.obsm")
+def _time_alias(t: float) -> str:
+    return f"{int(t)}" if float(t).is_integer() else str(t).replace(".", "p")
 
-    # Make this PCA active
-    adata.obsm["X_pca"] = adata.obsm[key_pca].copy()
+def _adapt_t_scale_by_cell_change(X_base_raw, X_proj, target_median=0.03, hard_cap=0.20):
+    X_base_raw = X_base_raw.tocsr()
+    X_proj     = X_proj.tocsr()
+    D = (X_proj - X_base_raw)
+    cell_L1  = np.asarray(np.abs(D).sum(axis=1)).ravel()
+    base_lib = np.asarray(X_base_raw.sum(axis=1)).ravel() + 1e-8
+    frac = cell_L1 / base_lib
+    med  = float(np.median(frac))
+    if med <= 1e-12:
+        return 1.0, med, float(np.percentile(frac, 90)), float(np.percentile(frac, 99))
+    # scale so median ≈ target_median, but don’t shrink more than hard_cap factor
+    scale = min(1.0, max(0.0, target_median / med))
+    scale = max(scale, target_median / max(med, hard_cap))
+    p90 = float(np.percentile(frac, 90)); p99 = float(np.percentile(frac, 99))
+    return float(scale), med, p90, p99
 
-    # Use stored neighbors if desired, else rebuild
-    if use_stored_neighbors and key_nei in adata.uns:
-        ng = adata.uns[key_nei]
-        adata.obsp["connectivities"] = ng["connectivities"].copy()
-        adata.obsp["distances"] = ng["distances"].copy()
-    else:
-        sc.pp.neighbors(adata, n_neighbors=n_neighbors, n_pcs=n_pcs)
+def project_and_cluster_adaptive(
+    adata, t: float,
+    *,
+    total_mode="S_plus_U",      # try S_plus_U for smoother behavior
+    weight_by_r2=True,
+    cap_delta_quantile=0.99,    # a bit tighter than 0.995
+    reuse_baseline_hvg=True,
+    target_median_change=0.03,  # aim for ~3% median per-cell L1 change
+    hard_cap=0.20               # don’t let shrinkage exceed ~5×
+):
+    # t==0: copy frozen baseline (exact match)
+    tkey = _time_alias(t)
+    if float(t) == 0.0:
+        adata.obsm[f"X_umap_time_{tkey}"] = adata.obsm["X_umap_baseline"].copy()
+        adata.obsm[f"X_pca_time_{tkey}"]  = adata.obsm["X_pca_baseline"].copy()
+        adata.obs[f"leiden_t{tkey}"]      = adata.obs["leiden_baseline"].copy()
+        return f"leiden_t{tkey}"
 
-    # UMAP
-    if set_umap:
-        if key_umap in adata.obsm:
-            adata.obsm["X_umap"] = adata.obsm[key_umap].copy()
-        else:
-            sc.tl.umap(adata)
+    # 1) raw projected counts (your existing function)
+    X_proj = compute_projected_counts(
+        adata, t,
+        total_mode=total_mode,
+        weight_by_r2=weight_by_r2,
+        cap_delta_quantile=cap_delta_quantile
+    )
 
-    adata.uns["selected_velocity_time"] = int(time)
-    return adata
+    # 2) adaptive throttle so the step is small relative to baseline
+    X_base_raw = adata.layers["counts_baseline_raw"].tocsr()
+    delta = (X_proj - X_base_raw)
+    scale, med, p90, p99 = _adapt_t_scale_by_cell_change(
+        X_base_raw, X_proj, target_median=target_median_change, hard_cap=hard_cap
+    )
+    if scale < 1.0:
+        X_proj = X_base_raw + delta.multiply(scale)
+    print(f"[adaptive] per-cell frac Δ: median={med:.4f}, p90={p90:.4f}, p99={p99:.4f}  → scale={scale:.3f}")
 
+    # 3) same Scanpy params as baseline (your existing runner)
+    run_scanpy_on_matrix_like_baseline(adata, X_proj, reuse_baseline_hvg=reuse_baseline_hvg)
 
-# ---------------------------------------------------------------------------
-# 4) Velocity angle computation & fast edge reweighting
-# ---------------------------------------------------------------------------
-
-def _row_normalize_csr(mat: sp.csr_matrix) -> sp.csr_matrix:
-    """Row-normalize a CSR matrix in-place-safe manner."""
-    mat = mat.tocsr(copy=True)
-    rowsum = np.array(mat.sum(axis=1)).ravel()
-    rowsum[rowsum == 0] = 1.0
-    mat.data /= np.repeat(rowsum, np.diff(mat.indptr))
-    return mat
-
-
-def calculate_velocity_angles(
-    adata: AnnData,
-    cell_indices: Optional[np.ndarray] = None,
-    edges_only: bool = True,
-    store_key: str = "velocity_edge_angles",
-    ensure_velocity: bool = True,
-    velocity_mode: str = "stochastic",
-) -> sp.csr_matrix:
-    """Compute pairwise RNA-velocity angles (radians) between cells.
-
-    By default computes **only on existing edges** of the current neighbor graph
-    (`adata.obsp['connectivities']`) and stores a CSR matrix of angles under
-    `adata.uns[store_key]`.
-
-    If `ensure_velocity=True` and `layers['velocity']` is missing, scVelo velocity
-    is computed in-place on `adata`.
-    """
-    if ensure_velocity and ("velocity" not in adata.layers or adata.layers["velocity"] is None):
-        scv.tl.velocity(adata, mode=velocity_mode)
-
-    if "velocity" not in adata.layers:
-        raise ValueError("No velocity layer found; ensure spliced/unspliced exist and run scv.tl.velocity first.")
-
-    V = adata.layers["velocity"]
-    if not isinstance(V, np.ndarray):
-        V = V.toarray()
-
-    n = adata.n_obs
-    if cell_indices is None:
-        cell_indices = np.arange(n)
-    else:
-        cell_indices = np.asarray(cell_indices)
-
-    if edges_only:
-        if "connectivities" not in adata.obsp:
-            raise ValueError("Neighbor graph not found in adata.obsp['connectivities'].")
-        G = adata.obsp["connectivities"].tocsr()
-        indptr, indices = G.indptr, G.indices
-
-        rows = []
-        cols = []
-        vals = []
-        # Precompute norms for selected cells
-        norms = np.linalg.norm(V, axis=1)
-        for i in cell_indices:
-            vi = V[i]
-            ni = norms[i]
-            start, end = indptr[i], indptr[i + 1]
-            for jj in range(start, end):
-                j = indices[jj]
-                if j == i:
-                    continue
-                vj = V[j]
-                nj = norms[j]
-                if ni == 0.0 or nj == 0.0:
-                    angle = np.pi / 2  # undefined → orthogonal
-                else:
-                    cos = float(np.dot(vi, vj) / (ni * nj))
-                    cos = max(-1.0, min(1.0, cos))
-                    angle = float(np.arccos(cos))
-                rows.append(i); cols.append(j); vals.append(angle)
-        angle_mat = sp.csr_matrix((vals, (rows, cols)), shape=(n, n))
-    else:
-        # Full all-pairs (careful: O(n^2))
-        rows, cols, vals = [], [], []
-        norms = np.linalg.norm(V, axis=1)
-        for i in cell_indices:
-            vi = V[i]; ni = norms[i]
-            for j in cell_indices:
-                if j == i:
-                    continue
-                vj = V[j]; nj = norms[j]
-                if ni == 0.0 or nj == 0.0:
-                    angle = np.pi / 2
-                else:
-                    cos = float(np.dot(vi, vj) / (ni * nj))
-                    cos = max(-1.0, min(1.0, cos))
-                    angle = float(np.arccos(cos))
-                rows.append(i); cols.append(j); vals.append(angle)
-        angle_mat = sp.csr_matrix((vals, (rows, cols)), shape=(n, n))
-
-    adata.uns[store_key] = angle_mat
-    return angle_mat
-
-
-def modify_edge_weights_by_velocity_angles_fast(
-    adata: AnnData,
-    angles: Optional[sp.csr_matrix] = None,
-    angle_store_key: str = "velocity_edge_angles",
-    min_scale: float = 0.05,
-    renormalize_rows: bool = True,
-) -> None:
-    """Rescale kNN edge weights using velocity-angle alignment.
-
-    Scaling uses `scale = 1 - angle/pi`, so 0°→1 (keep), 180°→0 (suppress).
-    A floor of `min_scale` is applied to avoid disconnecting the graph entirely.
-
-    If `angles` is None, tries `adata.uns[angle_store_key]`.
-    """
-    if "connectivities" not in adata.obsp:
-        raise ValueError("Neighbor graph not found in adata.obsp['connectivities'].")
-
-    W = adata.obsp["connectivities"].tocsr()
-
-    if angles is None:
-        if angle_store_key not in adata.uns:
-            raise ValueError("Angle matrix not provided and not found in adata.uns.")
-        angles = adata.uns[angle_store_key]
-    angles = angles.tocsr()
-
-    if W.shape != angles.shape:
-        raise ValueError("Angle matrix shape does not match connectivities.")
-
-    # Build a dict of (i, j) -> scale for edges present in W
-    # Efficient approach: map over W's nonzeros
-    Wi, Wj = W.nonzero()
-    angle_vals = angles[Wi, Wj].A.ravel()  # radians
-    # Convert to scale in [min_scale, 1]
-    scale = 1.0 - (angle_vals / np.pi)
-    scale = np.clip(scale, min_scale, 1.0)
-
-    # Multiply edge weights in-place
-    W.data *= scale
-
-    # Optional row normalization to keep degrees comparable
-    if renormalize_rows:
-        W = _row_normalize_csr(W)
-
-    adata.obsp["connectivities"] = W
-
-
-# ---------------------------------------------------------------------------
-# End of module
-# ---------------------------------------------------------------------------
+    # 4) Leiden with baseline resolution; stash outputs
+    lbl_key = f"leiden_t{tkey}"
+    sc.tl.leiden(adata, resolution=adata.uns["baseline_params"]["leiden_resolution"], key_added=lbl_key)
+    adata.obsm[f"X_umap_time_{tkey}"] = adata.obsm["X_umap"].copy()
+    adata.obsm[f"X_pca_time_{tkey}"]  = adata.obsm["X_pca"].copy()
+    return lbl_key
