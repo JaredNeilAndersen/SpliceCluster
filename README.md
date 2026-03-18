@@ -20,10 +20,10 @@ This makes it possible to ask:
 - [What SpliceCluster does](#what-splicecluster-does)
 - [How it works](#how-it-works)
 - [Key idea](#key-idea)
+- [Installation](#Installation)
 - [Features](#features)
 - [Requirements](#requirements)
 - [Expected AnnData structure](#expected-anndata-structure)
-- [Quick start](#quick-start)
 - [Core workflow](#core-workflow)
 - [API reference](#api-reference)
 - [Stored outputs](#stored-outputs)
@@ -114,6 +114,19 @@ Interpretation:
   - adaptive global throttling
 
 ---
+## Installation
+
+Install directly from GitHub:
+
+```bash
+python -m pip install "SpliceCluster @ git+https://github.com/JaredNeilAndersen/SpliceCluster.git"
+```
+Local: 
+```bash
+git clone https://github.com/JaredNeilAndersen/SpliceCluster.git
+cd SpliceCluster
+python -m pip install -e .
+```
 
 ## Features
 
@@ -129,6 +142,9 @@ Interpretation:
 - Diagnostics for checking what `.X` most closely represents
 
 ---
+
+
+
 
 ## Requirements
 
