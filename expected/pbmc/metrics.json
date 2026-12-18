@@ -1,0 +1,33 @@
+{
+  "n_cells": 2400,
+  "n_known": 2400,
+  "scanpy": {
+    "n_known": 2400,
+    "ari": 0.4485017242449351,
+    "nmi": 0.5902405341871098,
+    "purity": 0.7595833333333334,
+    "clusters": 7
+  },
+  "splicecluster": {
+    "n_known": 2400,
+    "ari": 0.4513810708449318,
+    "nmi": 0.5919175201787648,
+    "purity": 0.7629166666666667,
+    "clusters": 7
+  },
+  "changed_majority": 74,
+  "retained_majority": 2326,
+  "partition_ari": 0.9207480825194208,
+  "t0_ari": 1.0,
+  "projection": {
+    "t": 3.0,
+    "alpha": 0.04523615072997684,
+    "proposed_median": 1.105310668417821,
+    "realized_median": 0.05000000008952203
+  },
+  "n_hvgs": 2000,
+  "n_velocity_genes": 1187,
+  "target": 0.05,
+  "n_genes": 13902,
+  "n_changed_expression": 2400
+}

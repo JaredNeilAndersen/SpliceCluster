@@ -1,0 +1,20 @@
+{
+  "n_cells": 65878,
+  "scanpy": {
+    "n_known": 54744,
+    "ari": 0.3368644006733769,
+    "nmi": 0.5504683829701476,
+    "purity": 0.7042780944030396,
+    "clusters": 14
+  },
+  "splicecluster": {
+    "n_known": 54744,
+    "ari": 0.3903462337893062,
+    "nmi": 0.5467859062380405,
+    "purity": 0.7108358906912173,
+    "clusters": 14
+  },
+  "partition_ari": 0.6516473808605077,
+  "changed_majority": 4410,
+  "retained_majority": 61468
+}

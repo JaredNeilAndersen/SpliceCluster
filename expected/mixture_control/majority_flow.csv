@@ -1,0 +1,6 @@
+scanpy_majority_population,CD14+ Monocyte,CD19+ B,CD4+/CD25 T Reg,CD8+/CD45RA+ Naive Cytotoxic,Dendritic
+CD14+ Monocyte,764,1,0,1,12
+CD19+ B,0,394,0,0,0
+CD4+/CD25 T Reg,1,0,345,14,0
+CD8+/CD45RA+ Naive Cytotoxic,0,1,41,462,0
+Dendritic,4,1,0,0,359

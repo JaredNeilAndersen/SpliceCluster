@@ -1,0 +1,10 @@
+{
+  "mixing_coefficient": 0.04523615072997684,
+  "reference_ari_baseline": 0.4485017242449351,
+  "reference_ari_mixture_only": 0.4477196600389572,
+  "reference_ari_t3": 0.4513810708449318,
+  "changed_baseline_to_mixture": 76,
+  "changed_baseline_to_t3": 74,
+  "changed_mixture_to_t3": 20,
+  "partition_ari_mixture_vs_t3": 0.9789460842741592
+}

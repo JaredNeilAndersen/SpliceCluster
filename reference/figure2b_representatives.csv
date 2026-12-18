@@ -1,0 +1,9 @@
+cell_type,scanpy_purity,splicecluster_purity,scanpy_ari_1vr,splicecluster_ari_1vr,source
+CD19+ B,0.96,0.959,0.962,0.962,"Three-decimal values displayed in the uploaded completed notebook, selected solution 1"
+CD34+,0.831,0.804,0.786,0.773,"Three-decimal values displayed in the uploaded completed notebook, selected solution 1"
+CD14+ Monocyte,0.649,0.822,0.571,0.65,"Three-decimal values displayed in the uploaded completed notebook, selected solution 1"
+Dendritic,0.99,0.96,0.309,0.481,"Three-decimal values displayed in the uploaded completed notebook, selected solution 1"
+CD56+ NK,0.966,0.967,0.812,0.813,"Three-decimal values displayed in the uploaded completed notebook, selected solution 1"
+CD8+ Cytotoxic T,0.782,0.783,0.436,0.436,"Three-decimal values displayed in the uploaded completed notebook, selected solution 1"
+CD8+/CD45RA+ Naive Cytotoxic,0.967,0.683,0.195,0.343,"Three-decimal values displayed in the uploaded completed notebook, selected solution 1"
+CD4+/CD25 T Reg,0.609,0.616,0.399,0.389,"Three-decimal values displayed in the uploaded completed notebook, selected solution 1"

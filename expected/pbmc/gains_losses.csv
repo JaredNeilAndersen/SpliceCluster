@@ -1,0 +1,6 @@
+population,before,after,retained,gained,lost,net
+CD14+ Monocyte,778,771,765,6,13,-7
+CD19+ B,394,397,394,3,0,3
+CD4+/CD25 T Reg,360,380,343,37,17,20
+CD8+/CD45RA+ Naive Cytotoxic,504,483,466,17,38,-21
+Dendritic,364,369,358,11,6,5

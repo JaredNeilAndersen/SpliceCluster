@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "Please cite this version of SpliceCluster and acknowledge the source datasets used in your analysis."
+type: software
+title: "SpliceCluster: velocity-informed future-change clustering"
+version: "0.3.0"
+authors:
+  - family-names: Andersen
+    given-names: Jared N.
+    affiliation: University of Utah
+repository-code: "https://github.com/JaredNeilAndersen/SpliceCluster"
+license: MIT
+abstract: >-
+  SpliceCluster uses velocity-informed transcript changes to compare current
+  and projected single-cell clusters. This release contains a real Zheng PBMC
+  test subset, analysis notebooks, expected PBMC outputs and optional
+  workflows for germinal center B cell data supplied separately.
+keywords:
+  - RNA velocity
+  - single-cell RNA sequencing
+  - clustering
+  - germinal center B cells
+  - AnnData
