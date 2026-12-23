@@ -22,6 +22,8 @@ dependencies = [
 
 [project.optional-dependencies]
 ae = ["torch"]
+notebooks = ["loompy>=3.0.8", "ipykernel>=6", "nbformat>=5", "seaborn>=0.13"]
+# Keep the original installation extra working for existing environments.
 chpc = ["loompy>=3.0.8", "ipykernel>=6", "nbformat>=5", "seaborn>=0.13"]
 test = ["pytest>=8", "nbclient>=0.10", "ipykernel>=6"]
 

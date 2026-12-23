@@ -1,4 +1,6 @@
 # ============================== SpliceCluster: Baseline (strict) vs Projected t=0.25 ==============================
+import builtins
+
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -19,6 +21,14 @@ def _pick_matrix(adata, prefer_layer=None):
         if cand in adata.layers:
             return adata.layers[cand].copy()
     return adata.X.copy()
+
+def _display_table(table):
+    """Use rich display in notebooks and keep every column visible in scripts."""
+    if hasattr(builtins, "display"):
+        builtins.display(table)
+    else:
+        print(table.to_string(index=False))
+
 
 def _get_scalar(M, i, j):
     v = M[i, j]
@@ -294,7 +304,7 @@ def print_examples_for_cells_genes(adata, cells, genes):
                 delta_norm_log1p=proj_nrm - base_nrm
             ))
     df = pd.DataFrame(rows)
-    display(df)
+    _display_table(df)
     return df
 
 def print_top_changes(adata, n_cells=3, n_genes=5):
@@ -429,7 +439,7 @@ def report_X_vs_layers_consistency(adata, use_ambiguous=True, target_sum=1e4, to
 
     df = pd.DataFrame(results).sort_values("fro_diff")
     print("\n=== Which candidate matches .X best? (smaller is better) ===")
-    display(df)
+    _display_table(df)
 
     # show top-diff genes/cells for the best candidate
     best_name = df.iloc[0]["name"]
@@ -438,10 +448,10 @@ def report_X_vs_layers_consistency(adata, use_ambiguous=True, target_sum=1e4, to
                 "S_plus_U_plus_A(norm+log1p)": SUA_n}.get(best_name, S_n)
 
     print(f"\n=== Top {top_k} genes that differ most (.X vs {best_name}) ===")
-    display(_top_diff_genes(X, best_mat, adata.var_names.to_numpy(), k=top_k))
+    _display_table(_top_diff_genes(X, best_mat, adata.var_names.to_numpy(), k=top_k))
 
     print(f"\n=== Top {top_k} cells that differ most (.X vs {best_name}) ===")
-    display(_top_diff_cells(X, best_mat, adata.obs_names.to_numpy(), k=top_k))
+    _display_table(_top_diff_cells(X, best_mat, adata.obs_names.to_numpy(), k=top_k))
 
     # quick global hint if X looks like log1p-normalized counts
     X_dense_sample = X[:100, :100].toarray()  # small sample

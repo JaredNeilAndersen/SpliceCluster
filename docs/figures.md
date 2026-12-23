@@ -1,30 +1,36 @@
 # Study inputs and figure guide
 
-[Return to the release overview](../README.md) · [CHPC notebook](../notebooks/02_CHPC_SpliceCluster.ipynb) · [Offline example](../notebooks/01_Reviewer_demo.ipynb)
+[Return to the release overview](../README.md) · [study notebook](../notebooks/02_Study_workflows.ipynb) · [Offline example](../notebooks/01_Reviewer_demo.ipynb)
 
-The reviewer notebook uses only `data/zheng_pbmc.h5ad` and the accompanying PBMC reference tables. The CHPC notebook separates three tasks. It samples the original fitted human data, checks a saved human clustering solution and builds new mouse partitions. The files in `reference/` are historical comparison targets. No historical labels are used to fit a new graph.
+The reviewer notebook uses only `data/zheng_pbmc.h5ad` and the accompanying PBMC reference tables. The study notebook separates three tasks. It samples the original fitted human data, checks a saved human clustering solution and builds new mouse partitions. The files in `reference/` are historical comparison targets. No historical labels are used to fit a new graph.
 
-## Configure CHPC
+## Configure the study notebook
 
-Activate the environment from the README on a compute node. Open the second notebook in a fresh kernel. Paths derive from the user’s home directory. Change the paths in the first configuration cell or set `SC_HOME` before starting the kernel. Only the large new PBMC run is disabled by default. A missing input skips its branch. Inspect the availability table and output messages.
+Choose any Python kernel with the [notebook dependencies](../README.md#installation). In the first cell, set `ROOT` to your repository if you launched the notebook elsewhere. In section 1, edit just the paths for the analyses you want. The availability table shows which inputs the notebook found. The [PBMC example](../notebooks/01_Reviewer_demo.ipynb) works independently of these paths.
 
-| Setting | Expected input or effect |
-| --- | --- |
-| `PBMC_FILE` | `~/fadata_with_bulklabels.h5ad` with unique cell and gene IDs, `obs.bulk_labels`, counts, paired spliced and unspliced layers, `var.fit_beta` and `var.fit_gamma`. |
-| `SOLUTION` | The selected solution folder from `~/figure2_low_memory_outputs/figure2_followup_20261026/run_b589579647b8/solutions/`, ending in `solution_01__protected_same_hvg__nn15__r0p75__s0__t3_target0p05`. The input is `cell_assignments_and_coordinates.csv.gz` or `figure2_annotations_only.h5ad`. |
-| `REDRAW_SAVED` | Verify full-cohort counts, votes, ARIs and partitions before running `tools/replot_figure2.py`. Set false to keep the audit alone. |
-| `FULL_PBMC` | Set true to rerun the full study graph. The scaled 65,878 by 2,000 float64 block alone requires about 1 GiB. Additional memory is needed for layers, graphs, PCA and working copies. |
-| `MTX` and `LOOM` | `~/Original Graph Remake/x2_filtered_feature_bc_matrix` and `~/Original Graph Remake/17510X2.loom`. Use both for the raw GC route. |
-| `GC_H5AD` | Alternative path through `SC_GC_H5AD` or the notebook. Supply merged raw counts plus S and U, or processed X plus Ms and velocity. |
-| `GEOMETRY` | `fast` matches the saved geometry run. `manuscript` increases sampling. `test` is for small fixtures. Python `None` skips this branch. |
+The default input folder is `inputs/` in the repository. You can point `INPUTS` at another folder, or use absolute paths for individual files. For example, `GC_H5AD = input_path("SC_GC_H5AD", "my_gc.h5ad")` reads `my_gc.h5ad` from the input folder unless the environment variable is set.
 
-Each run creates a dated folder under `~/SpliceCluster_submission/`. It records versions and a final SHA-256 file list. Store that directory with the study files. It can contain barcodes, local paths and the processed mouse object. The public PBMC example is packaged separately.
+| Notebook setting | Optional environment variable | Input or effect |
+| --- | --- | --- |
+| `ROOT` | `SC_ROOT` | Repository folder. Automatically detected when starting in the repository root or `notebooks/`. |
+| `INPUTS` | `SC_HOME` | Base folder for relative study input paths. |
+| `RESULTS` | `SC_OUTPUT_DIR` | Writable base folder for results. Defaults to `results/` in the repository. |
+| `PBMC_FILE` | `SC_PBMC_FILE` | Full fitted PBMC H5AD. Defaults to `fadata_with_bulklabels.h5ad`. Supply unique cell and gene IDs, `obs["bulk_labels"]`, counts, paired spliced and unspliced layers, `var["fit_beta"]` and `var["fit_gamma"]`. |
+| `SOLUTION` | `SC_SOLUTION` | Folder containing the saved Figure 2 `cell_assignments_and_coordinates.csv.gz` or `figure2_annotations_only.h5ad`. Defaults to `figure2/`. |
+| `REDRAW_SAVED` | — | Verify full-cohort counts, votes, ARIs and partitions before running `tools/replot_figure2.py`. Set `False` for the audit alone. |
+| `FULL_PBMC` | — | Set `True` to refit the full study graph. The scaled 65,878 by 2,000 float64 block alone needs about 1 GiB. Allow additional memory for layers, graphs, PCA and working copies. |
+| `GC_H5AD` | `SC_GC_H5AD` | Supply merged raw counts with spliced and unspliced layers or processed X with Ms and velocity. Leave unset to use the paired inputs below. |
+| `MTX` and `LOOM` | `SC_MTX` and `SC_LOOM` | The 10x matrix directory and matching loom file. Defaults are `filtered_feature_bc_matrix/` and `velocity.loom`. |
+| `MARKER_CSV` | `SC_FIGURE3F` | Optional paired P-value table for Figure 3f. |
+| `GEOMETRY` | `SC_GEOMETRY` | `fast` matches the saved run. `manuscript` increases sampling. `test` is for small fixtures. Set Python `None` in the notebook to skip this branch. |
+
+Each run creates a dated folder under `RESULTS/study/` with package versions and a SHA-256 file list. Keep that directory private if it contains barcodes, local paths or a processed study object.
 
 ## Figure 2 · PBMC reassignment
 
 The selected settings are t = 3, shared 2,000 HVGs, 50 PCs, 15 Euclidean neighbors, weighted directed Leiden at resolution 0.75 and seed 0. Leiden is evaluated before UMAP. The historical graph used Scanpy 1.11.4. The release example uses 1.12.4. Exact historical assignments come from the saved solution. New graphs can change with the input, library versions or numerical platform.
 
-1. Read the count baseline B. The original study and its sample both use the counts layer. The paired S and U matrices differ in scale from B. The original study reader uses the first available layer among counts, raw_counts, X_raw and spliced. The chosen layer is recorded in the study subset. Check B against S + U when interpreting a new study run.
+1. Read the count baseline B. The original study uses the counts layer. The bundled sample stores those counts in `.X`. The paired S and U matrices differ in scale from B. The original study reader uses the first available layer among counts, raw_counts, X_raw and spliced. The chosen layer is recorded in the study subset. Check B against S + U when interpreting a new study run.
 2. Calculate V = βU − γS. Suppress genes with invalid rate pairs. If available, use fit_r2 or velocity_r2 in [0,1] to weight V. Otherwise use unit weights. Clip each gene at the 99th percentile of its nonzero absolute velocities, preserving signs.
 3. For positive t, form C = max(S + tV, 0) + U. Reduce the step if the median per-cell sum of absolute changes divided by baseline depth exceeds 0.05. Return B + α(C − B). The independent t = 0 branch copies B, rebuilds the graph and checks ARI against baseline.
 4. Freeze the selected Figure 2 mask. This run used the historical `seurat_v3` procedure on normalized, log-transformed baseline data. The general `cluster_pair` helper selects on counts by default. To reproduce Figure 2 use `benchmark.run`. Each condition uses depth across all genes, target 10,000, log1p, the same HVGs, scaling capped at 10 and ARPACK PCA.
@@ -71,16 +77,16 @@ Both `GC_figures/DZLZ` and `GC_figures/PM` contain a row per cell in `cells.csv.
 | 3d, 4d | The Sankeys use identical cell IDs and identical Δ assignments to the heatmaps. Upper and lower tails use ≥90th and ≤10th percentiles, including ties. `to_delta_*` and `to_projected_*` tables keep the two possible destinations separate. |
 | 3e, 4e | Divide the within-cluster upper-tail fraction by the overall upper-tail fraction. R² is the between-cluster sum of squares divided by the total for the same continuous axis. This describes score concentration within each partition. |
 | 3f | To replot the historical values, set `SC_FIGURE3F` to a local CSV with columns `gene`, `program`, `Scanpy` and `SpliceCluster`. The last two columns hold paired P-values. The plotting table is a separate input. The source plotting table alone cannot recover the expression matrix, grouping, test, adjustment and choice of a value per marker. |
-| S3 | Marker violins show signed Δ by community. The DZ/LZ panel uses Rel, Il21r, Bcl6 and Mcm2. The plasma/memory panel uses Irf4, Ighg1, Bach2 and Cr2. The graph comparison includes both raw Laplacian energy and energy divided by total adjacency weight. |
+| S2a–b | Marker violins show signed Δ by community. The DZ/LZ panel uses Rel, Il21r, Bcl6 and Mcm2. The plasma/memory panel uses Irf4, Ighg1, Bach2 and Cr2. The graph comparison includes both raw Laplacian energy and energy divided by total adjacency weight. |
 
-The table below gives historical scores for comparison. The CHPC notebook writes `vs_recorded.csv` with new R² values and agreement at four decimals. Use the new cell table to confirm any cluster-specific statement.
+The original analysis files retain the `S3_` prefix for panels now in Supplementary Figure S2. The table below gives historical scores for comparison. The study notebook writes `vs_recorded.csv` with new R² values and agreement at four decimals. Use the new cell table to confirm any cluster-specific statement.
 
 | Recorded axis | Baseline R² | Projected-expression R² | Δ R² |
 | --- | ---: | ---: | ---: |
 | DZ − LZ | 0.1852 | 0.2484 | 0.4035 |
 | Plasma − memory | 0.1510 | 0.2531 | 0.5030 |
 
-## S3 · Matched geometry
+## S2c · Matched geometry
 
 In the later analysis the three spaces are matched on cell IDs and genes. These are spliced moments (Ms), clipped projected expression and standardized Δ. The geometry baseline uses Ms, whereas the expression clustering baseline uses X. Shared subsamples and reference draws reduce differences from random sampling. The saved run used ten draws of 500 cells per contrast. The extended mode uses 50 draws each at 300, 500 and 800 cells. An optional small-input check uses two draws of 120.
 

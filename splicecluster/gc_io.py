@@ -7,7 +7,8 @@ import scanpy as sc
 import scvelo as scv
 import anndata as ad
 import scipy.sparse as sp
-from IPython.display import display
+
+from .core import _display_table
 
 
 def check_barcodes(obj):
@@ -400,7 +401,7 @@ def _choose_barcode_pair(
     )
 
     print("Top barcode-normalization candidates:")
-    display(diagnostics_table.head(10))
+    _display_table(diagnostics_table.head(10))
 
     (
         overlap,

@@ -180,3 +180,21 @@ def test_recount_and_trace(tmp_path):
     assert full.loc["CD14+ Monocyte", "Dendritic"] == 613
     with pytest.raises(ValueError, match="sample order"):
         figure2.trace(a[::-1].copy(), ROOT / "reference", tmp_path)
+
+def test_inspection_helpers_in_python(monkeypatch, capsys):
+    import builtins
+    from splicecluster import print_top_changes, report_X_vs_layers_consistency
+
+    monkeypatch.delattr(builtins, "display", raising=False)
+    a = ad.AnnData(X=np.log1p([[7500., 2500.], [2500., 7500.]]))
+    counts = csr_matrix([[3., 1.], [1., 3.]])
+    a.layers["spliced"] = counts
+    a.layers["unspliced"] = csr_matrix([[0., 1.], [1., 0.]])
+    a.layers["counts_baseline_raw"] = counts.copy()
+    a.layers["X_baseline_backup"] = a.X.copy()
+    a.layers["projected_counts_raw"] = counts + a.layers["unspliced"]
+    report = report_X_vs_layers_consistency(a, top_k=1)
+    assert report["best_match"] == "S_only(norm+log1p)"
+    print_top_changes(a, n_cells=1, n_genes=1)
+    text = capsys.readouterr().out
+    assert "fro_diff" in text and "delta_raw" in text
